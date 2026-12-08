@@ -17,10 +17,10 @@
  *   ↑2.1k ↓3.4k R45.2k W12.1k CH88.1% $0.123 42.5%/200k   model
  *   ⚡123/99 ⏱ 32s/1m 54s/2d 4h 5m 6s
  *
- * - runTps: tokens/sec of the current agent run (live while running).
- * - avgTps: session average tokens/sec over all completed agent runs
- *   (output tokens / wall time, thinking and tool calls included). Resets
- *   per session.
+ * - runTps: decode tokens/sec — output tokens divided by active generation
+ *   time (thinking + streaming text), excluding tool calls and idle gaps.
+ * - avgTps: session average decode tokens/sec over completed runs. Resets
+ *   per session. Duration placeholders remain wall-clock.
  * - sessionDuration: wall-clock time since the current session started,
  *   updating every second whether the agent is running or not. Persisted
  *   per session: `/new` restarts it, resume/reload/fork continue it.
@@ -47,8 +47,17 @@ import { performance } from "node:perf_hooks";
 // ---------------------------------------------------------------------------
 
 let runStartedAt = 0; // epoch ms when the in-flight agent run started
-let runTokens = 0; // output tokens from completed assistant messages in the run
+let runTokens = 0; // output tokens from completed assistant messages in the run (persisted)
 let messageTokens = 0; // live output tokens of the in-flight assistant message
+let streamChars = 0; // streamed text/thinking chars in the current assistant message
+let streamStartedAt = 0; // monotonic time of the first streamed delta in that message
+let messageStartedAt = 0; // fallback window start for messages without streamed deltas
+let runDecodeTokens = 0; // final output tokens of completed assistant messages in this run
+let runDecodeMs = 0; // active generation time of those messages, tool calls excluded
+let totalDecodeTokens = 0; // session decode totals across completed runs
+let totalDecodeMs = 0;
+let lastDecodeTokens = 0;
+let lastDecodeMs = 0;
 let lastTps: number | undefined; // TPS of the last completed agent run
 let lastDurationMs: number | undefined; // wall time of the last completed agent run
 let lastRunTokens = 0; // output tokens of the last completed agent run
@@ -107,18 +116,31 @@ function resetTrackingState(): void {
   lastRunTokens = 0;
   totalOutputTokens = 0;
   totalDurationMs = 0;
+  totalDecodeTokens = 0;
+  totalDecodeMs = 0;
+  lastDecodeTokens = 0;
+  lastDecodeMs = 0;
+  runDecodeTokens = 0;
+  runDecodeMs = 0;
+  streamChars = 0;
+  streamStartedAt = 0;
+  messageStartedAt = 0;
   sessionStartedAt = monotonicNow(); // no snapshot: the session timer starts now
 }
 
 function snapshotTrackingState() {
   return {
-    version: 2,
+    version: 3,
     totalOutputTokens,
     totalDurationMs,
     lastTps,
     lastDurationMs,
     lastRunTokens,
     sessionStartedAt,
+    totalDecodeTokens,
+    totalDecodeMs,
+    lastDecodeTokens,
+    lastDecodeMs,
   };
 }
 
@@ -148,12 +170,12 @@ function restoreTrackingState(entries: readonly unknown[]): void {
     }
     if (!isRecord(entry.data)) return;
     const state = entry.data;
-    if ((state.version !== 1 && state.version !== 2) ||
+    if ((state.version !== 1 && state.version !== 2 && state.version !== 3) ||
       !isNonNegativeNumber(state.totalOutputTokens) ||
       !isNonNegativeNumber(state.totalDurationMs) || !isNonNegativeNumber(state.lastRunTokens)) {
       return;
     }
-    if (state.version === 2 && !isPositiveNumber(state.sessionStartedAt)) return;
+    if ((state.version === 2 || state.version === 3) && !isPositiveNumber(state.sessionStartedAt)) return;
     const hasLastRun = state.lastRunTokens > 0;
     const validLastTps = isNonNegativeNumber(state.lastTps);
     const validLastDuration = isNonNegativeNumber(state.lastDurationMs);
@@ -169,22 +191,40 @@ function restoreTrackingState(entries: readonly unknown[]): void {
     lastRunTokens = state.lastRunTokens;
     lastTps = validLastTps ? state.lastTps : undefined;
     lastDurationMs = validLastDuration ? state.lastDurationMs : undefined;
-    if (state.version === 2) sessionStartedAt = state.sessionStartedAt;
+    if (state.version === 3) {
+      totalDecodeTokens = isNonNegativeNumber(state.totalDecodeTokens) ? state.totalDecodeTokens : totalOutputTokens;
+      totalDecodeMs = isNonNegativeNumber(state.totalDecodeMs) ? state.totalDecodeMs : totalDurationMs;
+      lastDecodeTokens = isNonNegativeNumber(state.lastDecodeTokens) ? state.lastDecodeTokens : lastRunTokens;
+      lastDecodeMs = isNonNegativeNumber(state.lastDecodeMs) ? state.lastDecodeMs : lastDurationMs;
+    } else {
+      // v1/v2 snapshots only have wall time; use it as the decode fallback.
+      totalDecodeTokens = totalOutputTokens;
+      totalDecodeMs = totalDurationMs;
+      lastDecodeTokens = lastRunTokens;
+      lastDecodeMs = lastDurationMs;
+    }
+    if (state.version >= 2) sessionStartedAt = state.sessionStartedAt;
     return;
   }
 }
 
 function liveTps(): number | undefined {
   if (runStartedAt === 0) return undefined;
-  const tokens = runTokens + messageTokens;
-  if (tokens <= 0) return undefined;
-  const elapsedSec = (monotonicNow() - runStartedAt) / 1000;
-  return elapsedSec > 0 ? tokens / elapsedSec : undefined;
+  if (streamStartedAt > 0 && messageTokens > 0) {
+    const sec = (monotonicNow() - streamStartedAt) / 1000;
+    if (sec > 0) return messageTokens / sec;
+  }
+  // Between messages (tool calls, pauses): hold this run's decode rate.
+  if (runDecodeMs > 0 && runDecodeTokens > 0) return runDecodeTokens / (runDecodeMs / 1000);
+  return undefined;
 }
 
 function sessionAvgTps(): number | undefined {
-  if (totalDurationMs <= 0) return undefined;
-  return totalOutputTokens / (totalDurationMs / 1000);
+  const tokens = totalDecodeTokens + runDecodeTokens + messageTokens;
+  const ms = totalDecodeMs + runDecodeMs +
+    (streamStartedAt > 0 ? (monotonicNow() - streamStartedAt) : 0);
+  if (ms <= 0) return undefined;
+  return tokens / (ms / 1000);
 }
 
 /** Format a duration as 32s, 1m 54s, or 2h 5m; with full: 2d 4h 3m 2s. */
@@ -245,6 +285,8 @@ const IF_ANY_SUFFIX = "IfAny";
 const DEFAULT_FORMAT = "\n\u26A1\uFE0E{runTps}/{avgTps} \u23F1\uFE0E\u2009{runDuration}/{totalDuration}/{sessionDuration}";
 
 let statsFormat = DEFAULT_FORMAT;
+/** Characters per output token for the live estimate before final usage arrives. */
+let charsPerToken = 4;
 
 /** Load the optional ~/.pi/agent/response-stats.json config. */
 function loadStatsConfig(): void {
@@ -252,9 +294,14 @@ function loadStatsConfig(): void {
     const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
     const config = JSON.parse(readFileSync(join(agentDir, "response-stats.json"), "utf8")) as {
       format?: unknown;
+      charsPerToken?: unknown;
     };
     if (typeof config.format === "string" && config.format.length > 0) {
       statsFormat = config.format;
+    }
+    if (typeof config.charsPerToken === "number" &&
+        Number.isFinite(config.charsPerToken) && config.charsPerToken > 0) {
+      charsPerToken = config.charsPerToken;
     }
   } catch {
     // missing or unreadable config: keep the default format
@@ -356,34 +403,82 @@ export default function (pi: ExtensionAPI) {
     runStartedAt = monotonicNow();
     runTokens = 0;
     messageTokens = 0;
+    runDecodeTokens = 0;
+    runDecodeMs = 0;
+    streamChars = 0;
+    streamStartedAt = 0;
+  });
+
+  pi.on("message_start", (event) => {
+    if (event.message.role !== "assistant") return;
+    messageTokens = 0;
+    streamChars = 0;
+    streamStartedAt = 0;
+    messageStartedAt = monotonicNow();
   });
 
   pi.on("message_update", (event) => {
     if (runStartedAt === 0 || event.message.role !== "assistant") return;
-    const output = event.assistantMessageEvent.partial.usage?.output;
-    if (typeof output === "number" && output > messageTokens) messageTokens = output;
+    const ev = event.assistantMessageEvent;
+    if (ev.type === "text_delta" || ev.type === "thinking_delta" || ev.type === "toolcall_delta") {
+      streamChars += ev.delta.length;
+    }
+    // Some providers leave usage.output at 0 until the message ends, so
+    // estimate from streamed characters until the final count arrives.
+    const reported = event.message.usage?.output ?? ev.partial.usage?.output;
+    const estimated = Math.ceil(streamChars / charsPerToken);
+    if (streamStartedAt === 0 && (estimated > 0 || (typeof reported === "number" && reported > 0))) {
+      streamStartedAt = monotonicNow();
+    }
+    messageTokens = Math.max(
+      messageTokens,
+      estimated,
+      typeof reported === "number" ? reported : 0,
+    );
   });
 
   pi.on("message_end", (event) => {
     if (event.message.role !== "assistant" || runStartedAt === 0) return;
     const message = event.message as AssistantMessage;
-    runTokens += message.usage?.output ?? 0;
+    const tokens = message.usage?.output ?? messageTokens;
+    runTokens += tokens;
+    const decodeStartedAt = streamStartedAt > 0 ? streamStartedAt : messageStartedAt;
+    if (decodeStartedAt > 0) {
+      const decodeMs = Math.max(1, monotonicNow() - decodeStartedAt);
+      runDecodeTokens += tokens;
+      runDecodeMs += decodeMs;
+      lastTps = runDecodeTokens / (runDecodeMs / 1000);
+    }
     messageTokens = 0;
+    streamChars = 0;
+    streamStartedAt = 0;
+    messageStartedAt = 0;
   });
 
   pi.on("agent_end", () => {
     if (runStartedAt === 0) return;
     const elapsedMs = monotonicNow() - runStartedAt;
     const tokens = runTokens;
+    const decodeTokens = runDecodeTokens > 0 ? runDecodeTokens : tokens;
+    const decodeMs = runDecodeMs > 0 ? runDecodeMs : elapsedMs;
     runStartedAt = 0;
     runTokens = 0;
+    runDecodeTokens = 0;
+    runDecodeMs = 0;
     messageTokens = 0;
+    streamChars = 0;
+    streamStartedAt = 0;
+    messageStartedAt = 0;
     if (tokens <= 0 || elapsedMs <= 0) return;
-    lastTps = tokens / (elapsedMs / 1000);
+    lastTps = decodeTokens / (decodeMs / 1000);
     lastDurationMs = elapsedMs;
     lastRunTokens = tokens;
+    lastDecodeTokens = decodeTokens;
+    lastDecodeMs = decodeMs;
     totalOutputTokens += tokens;
     totalDurationMs += elapsedMs;
+    totalDecodeTokens += decodeTokens;
+    totalDecodeMs += decodeMs;
     persistTrackingState(pi);
   });
 

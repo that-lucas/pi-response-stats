@@ -10,8 +10,8 @@ The footer shows the current run's TPS and duration alongside session averages:
 
 ## What it shows
 
-- **Current run**: TPS and duration of the most recent agent run, live while running (every thinking block and tool call counts)
-- **Session totals**: average TPS and total time across all runs in the current session; the total time ticks live during a run
+- **Current run**: decode TPS and wall-clock duration of the most recent agent run, live while running. TPS divides output tokens by active generation time (thinking + streaming), excluding tool calls and idle gaps
+- **Session totals**: average decode TPS and total wall time across all runs in the current session; the total time ticks live during a run
 - **Session runtime**: wall-clock time since the current session started, updating every second regardless of activity (agent runs, typing, or idle)
 
 Statistics are stored per session and branch:
@@ -32,6 +32,15 @@ The stats line is configurable. Set `format` in `~/.pi/agent/response-stats.json
 
 ```json
 { "format": "\n⚡{runTps}/{avgTps} ⏱{runDuration}/{totalDuration}/{sessionDuration}" }
+```
+
+Some providers (including opencode-go) report `usage.output` as `0` until the message ends. The line
+therefore estimates live tokens from streamed characters at `charsPerToken` characters per token and
+uses the final provider count when the message completes. Set `charsPerToken` in the same config file
+to tune the estimate (default `4`; lower for code-heavy output):
+
+```json
+{ "format": "\n⚡{runTps}/{avgTps} ⏱{runDuration}/{totalDuration}/{sessionDuration}", "charsPerToken": 4 }
 ```
 
 ### Placeholders
@@ -96,4 +105,4 @@ Or copy `response-stats.ts` to `~/.pi/agent/extensions/` and run `/reload`.
 
 ## Behavior
 
-Works automatically, no commands or shortcuts. The line is always visible; values fill in as runs complete.
+Works automatically, no commands or shortcuts. The line is always visible; values fill in as runs complete. TPS measures model generation speed: tool execution time never lowers the displayed rate, while the three duration placeholders continue to report wall-clock time. Messages without streamed deltas use `message_start` as the window start.
